@@ -1,10 +1,10 @@
 # Windows 打包（nsis 安装包）
-# 触发：**仅手动 workflow_dispatch**（2026-10-02 起去掉了 v* 标签触发）
+# 触发：仅手动 workflow_dispatch
 #
-# ⚠️ 为什么去掉标签触发：本文件同时存在于**公开仓库**（Longt-audio/voxminutes），
-#    而公开仓库**没有** TAURI_SIGNING_PRIVATE_KEY 等 secrets → 一旦 push v* 标签，
-#    公开仓库也会跑一次这个工作流并失败（红叉，还白等 40 分钟）。
-#    构建统一在私有构建仓库 Longt-audio/voxminutes-build 里用 dispatch 触发。
+# ⚠️ 本文件为 fork 仓库使用的修改版：
+#    1) 已关闭 Tauri updater 签名（不依赖 TAURI_SIGNING_PRIVATE_KEY secrets）
+#    2) 已禁用「发布到 Releases」步骤，构建产物只通过 Actions Artifacts 下载
+#    3) 保留手动触发 workflow_dispatch
 #
 # 本地等价流程见 frontend/scripts/prepare-windows-sidecars.ps1（装 ffmpeg.exe + llama-helper.exe）。
 #
@@ -15,11 +15,6 @@
 #       llama-helper 编译         9.5 分
 #       其余 15 个步骤合计        1.8 分
 #   也就是说 97% 的时间在编译依赖，跟改动量无关 —— 所以**缓存能不能命中是唯一关键**。
-#
-#   而此前缓存是坏的：rust-cache 只存了 0.19 GB（正常的 target 应该 3~6 GB），
-#   原因是**早期一次失败的运行**存下了一个不含 target 的缓存，之后 key 一直没变，
-#   rust-cache 就永远「命中」它、**跳过保存**，于是每次都是冷构建。
-#   → 下面用 prefix-key 换代强制重建；RUSTFLAGS / Cargo.lock 变化也会自动换 key。
 #
 #   两种档位（workflow_dispatch 的 profile 输入）：
 #       release（默认）52 分 → 缓存生效后约 10 分，发布用
@@ -59,7 +54,7 @@ on:
 jobs:
   build:
     runs-on: windows-latest
-    # 需要写权限才能把安装包发布到 Releases（GITHUB_TOKEN 默认对私有仓库是只读）
+    # 发布步骤已禁用，保留写权限不影响构建；若将来恢复 Release 发布可继续使用
     permissions:
       contents: write
     steps:
@@ -126,37 +121,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
-          # ⚠️ 换代前缀（2026-09-30）：旧缓存只含 cargo registry（0.19 GB）、不含 target，
-          # 且因为 key 没变，rust-cache 每次都「命中」它并**跳过保存** →
-          # 52 分钟里 51 分钟都在重编依赖。改这个前缀会强制重新保存一份完整缓存。
-          # 以后再遇到「缓存看着命中但构建依然很慢」，就把 v1 改成 v2、v3… 再跑一次。
-          # ⚠️ v1 → v2（2026-09-30）：v1 那次缓存虽然省了编译时间，但暴露了
-          #   「运行时 DLL 不在 cargo 缓存里」→ 打包必失败（见下面 Force re-stage 的注释）。
-          #   改用 v2 走一次冷构建，把 DLL 重新产出并写进下面的 resources-dll 专用缓存；
-          #   之后 v2 缓存 + resources-dll 缓存都在，才既快又能出包。
+          # ⚠️ 只缓存 ~/.cargo（省下载时间），target/ 每次重新编译。
+          # 原因见原文件长注释：rust-cache 会保存 target/ 指纹却排除 build/*/out，
+          # 导致缓存命中时 cargo 跳过构建脚本 → sherpa-onnx-c-api.lib 等链接期产物缺失。
           prefix-key: v4-rust
-          # ⚠️⚠️ 关键决定（2026-09-30，踩了 8 次 CI 之后）：**不缓存 target/**。
-          #
-          # 原因：rust-cache 会保存 target/ 下的**指纹**，却**排除 build/*/out** ——
-          # 而 ort-sys / sherpa-onnx-sys 的构建脚本产物（链接期必需的
-          # sherpa-onnx-c-api.lib、以及运行时 onnxruntime.dll 等）恰恰就在
-          # build/<crate>-<hash>/out/ 里。实测我们自己的 build-script-out 缓存
-          # 只有 125 MB、里面根本没有那个 .lib。
-          # 于是缓存命中时 cargo 以为「已构建」而跳过构建脚本 → .lib/.dll 从未出现
-          # → 链接必失败：lld-link: error: could not open 'sherpa-onnx-c-api.lib'
-          #
-          # 试过且**无效**的补救（都别再加回来）：
-          #   · 删 build/{ort,sherpa-onnx}* 逼重跑 → 把链接搜索路径也删了，另一种失败
-          #   · src-tauri/build.rs 递归搜索 → target/ 里压根没有
-          #   · actions/cache 缓存 build/ → 缓存里就是缺 out/
-          #   · 只删 .fingerprint 逼重跑 → 实测也没能触发重跑
-          #
-          # 所以：**只缓存 ~/.cargo（省下载时间），target/ 每次重新编译**。
-          # 代价是每次构建约 45 分钟，但**每次都能成功** —— 对发版流水线来说，
-          # 可靠性远比省 30 分钟重要（今晚已经因此浪费了 8 次构建）。
           cache-targets: false
-          # 失败也要存缓存：首次失败在最后一步（打包），若不留缓存，
-          # 下一次重跑要白白再编译 30 多分钟。
           cache-on-failure: true
 
       - name: Install frontend deps
@@ -187,28 +156,11 @@ jobs:
             "$dst/llama-helper-x86_64-pc-windows-msvc.exe" -Force
           Get-ChildItem $dst | Format-Table Name, Length
 
-      # ── 运行时 DLL 专用缓存（**这是真正的解法**）──────────────────────────
-      # 为什么不能只靠 rust-cache：onnxruntime.dll / sherpa-onnx-*.dll 是
-      #   ort-sys / sherpa-onnx-sys **构建时的副作用产物**（下载后复制），
-      #   cargo 不把它们当产物，rust-cache 也就不会缓存；
-      #   缓存命中时 build script 不重跑 → DLL 从未出现 → 打包报
-      #   "resource path `resources-dll\onnxruntime.dll` doesn't exist"。
-      # 实测过两条不奏效的路：① 删 build 目录逼 build script 重跑（重跑后 DLL 落在
-      #   别处，甚至不重新下载）；② src-tauri/build.rs 递归搜索（target/ 里根本没有）。
-      # 所以干脆把 build.rs **已经暂存好的** resources-dll/ 直接缓存起来 ——
-      # 只要成功构建过一次，之后每次都能命中。
+      # ── 运行时 DLL 专用缓存 ──────────────────────────────────────────────
       - name: Restore build-script outputs
         id: bso
         uses: actions/cache/restore@v4
         with:
-          # ⚠️ 两个都要缓存，缺一不可（2026-09-30 血泪）：
-          #   ① target/<profile>/build —— ort-sys / sherpa-onnx-sys 的构建脚本产物：
-          #      **链接期必需的 import 库** sherpa-onnx-c-api.lib 就在这里。
-          #      只缓存 resources-dll（只有 .dll）不够：rust-cache 会恢复**指纹**
-          #      让 cargo 以为这个 crate 已经构建好了，从而跳过构建脚本 ——
-          #      但产物 `.lib` 不在 cargo 的缓存范围内 → 链接报
-          #        lld-link: error: could not open 'sherpa-onnx-c-api.lib'
-          #   ② frontend/src-tauri/resources-dll —— build.rs 暂存好的运行时 DLL
           path: frontend/src-tauri/resources-dll
           key: runtime-dll-${{ env.TARGET_DIR }}-${{ hashFiles('Cargo.lock') }}
 
@@ -240,6 +192,24 @@ jobs:
             exit 1
           }
 
+      # ── 关闭 updater 签名产物（fork 环境无签名密钥）─────────────────────
+      # 原 tauri.conf.json 里 bundle.createUpdaterArtifacts = true 会要求
+      # TAURI_SIGNING_PRIVATE_KEY，缺失时 `pnpm tauri build` 直接失败。
+      # 这里在构建前把该开关改成 false，产出的安装包不带 .sig，
+      # 自动更新功能不可用，但安装包本身可正常安装使用。
+      - name: Disable updater artifacts (skip signing)
+        shell: pwsh
+        run: |
+          $confPath = "frontend/src-tauri/tauri.conf.json"
+          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+          if ($conf.bundle.PSObject.Properties.Name -contains 'createUpdaterArtifacts') {
+            $conf.bundle.createUpdaterArtifacts = $false
+          } else {
+            $conf.bundle | Add-Member -NotePropertyName createUpdaterArtifacts -NotePropertyValue $false
+          }
+          $conf | ConvertTo-Json -Depth 100 | Set-Content $confPath -Encoding utf8
+          Write-Host "✅ 已设置 bundle.createUpdaterArtifacts = false"
+
       - name: Build Tauri app (nsis)
         working-directory: frontend
         # 这步会顺带跑 tauri.conf.json 的 beforeBuildCommand（`pnpm build` = next build）。
@@ -248,76 +218,41 @@ jobs:
         env:
           # 让 Tauri CLI 不要在 CI 上尝试彩色/交互输出（日志更干净）
           CI: 'true'
-          # ⚠️ 自动更新的签名密钥（2026-09-30 启用 updater 后**必须**有）：
-          # tauri.conf.json 的 bundle.createUpdaterArtifacts = true 会让 Tauri CLI
-          # 在打包后**用私钥给安装包盖章**（生成 <name>.exe.sig）。
-          # 没有这两个变量 → 构建直接失败。
-          # 私钥的离线备份见用户移动硬盘 / 桌面「VoxMinutes签名密钥备份」文件夹，
-          # 详细说明见 voxminutes/自动更新与签名密钥说明.md
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # 签名已关闭：不再传入 TAURI_SIGNING_PRIVATE_KEY / _PASSWORD
 
-      - name: Verify updater artifacts (签名产物必须存在)
-        shell: pwsh
-        run: |
-          # ⚠️ Tauri v2 的 **NSIS** 更新产物就是安装包本身：
-          #      <name>.exe      ← 更新载荷（客户端下载并静默安装的就是它）
-          #      <name>.exe.sig  ← 与之配对的签名
-          #   并不是 .nsis.zip（那是别的 bundle 形态的命名，2026-09-30 实测确认）。
-          $dir = "target/${{ env.TARGET_DIR }}/bundle/nsis"
-          $exe = Get-ChildItem $dir -Filter *.exe -ErrorAction SilentlyContinue
-          $sig = Get-ChildItem $dir -Filter *.exe.sig -ErrorAction SilentlyContinue
-          if (-not $exe) { Write-Error "❌ 没有 .exe：NSIS 打包没产出安装包"; exit 1 }
-          if (-not $sig) { Write-Error "❌ 没有 .exe.sig：签名没生效（TAURI_SIGNING_PRIVATE_KEY 配好了吗？），自动更新会失效"; exit 1 }
-          Write-Host "✅ 更新载荷: $($exe.Name)  $([math]::Round($exe.Length/1MB,1)) MB"
-          Write-Host "✅ 签名文件: $($sig.Name)  $($sig.Length) 字节"
-          Write-Host "---- 签名内容（latest.json 要用）----"
-          Get-Content $sig.FullName | Select-Object -First 1
+      # 注意：原「Verify updater artifacts」步骤已删除。
+      # 它校验 .exe.sig 是否存在，关闭签名后必然失败，故移除。
 
       - name: Upload nsis installer
         uses: actions/upload-artifact@v4
         with:
           name: voxminutes-windows-${{ env.BUILD_PROFILE }}
           # 仓库根是 cargo workspace，bundle 产物在 <repo>/target/<profile> 下
-          # .exe = 完整安装包，**同时就是自动更新的载荷**；.exe.sig = 配套签名
+          # 只上传 .exe（签名关闭后不再有 .exe.sig）
           path: |
             target/${{ env.TARGET_DIR }}/bundle/nsis/*.exe
-            target/${{ env.TARGET_DIR }}/bundle/nsis/*.exe.sig
           if-no-files-found: error
 
-      # ── 固定入口：每次构建都更新同一个 Release ────────────────────────────
-      # 为什么要这一步：Actions 的 Artifacts 藏在每次运行页面里，找起来很麻烦；
-      # 而且 90 天就过期。这里把安装包同时挂到固定 tag 上，于是永远有稳定下载页：
-      #   release 档 → /releases/tag/windows-latest       （正式测试包）
-      #   dev     档 → /releases/tag/windows-latest-dev   （UI 验证包，单独放，
-      #                避免 debug 包覆盖掉正式测试包）
+      # ── 发布到 Releases（已禁用）────────────────────────────────────────
+      # fork 仓库默认 GITHUB_TOKEN 对 Release 写操作可能受限，且首次构建
+      # 建议只通过 Artifacts 下载。确认构建稳定后，把下面的 if: false 改成
+      # if: always() 即可恢复发布到固定 tag 的行为。
       - name: Publish to Releases (always-latest)
+        if: false
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: VoxMinutes · Windows 最新构建（${{ env.BUILD_PROFILE }}）
           prerelease: false
-          # 同名资产会被替换，保证这个页面永远是最新的
           files: |
             target/${{ env.TARGET_DIR }}/bundle/nsis/*.exe
-            target/${{ env.TARGET_DIR }}/bundle/nsis/*.exe.sig
           body: |
             **这是自动发布的最新 Windows 构建**（档位：`${{ env.BUILD_PROFILE }}`），每次 CI 构建成功后覆盖更新。
 
             - 提交：`${{ github.sha }}`
             - 运行：[#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
 
-            > `dev` 档是为**界面验证**准备的快速构建（约 15 分钟），程序本身比 release 慢，
-            > 请勿用于正式测试。
-
-            安装说明：双击安装包 → 出现「Windows 已保护你的电脑」时点
-            **「更多信息」→「仍要运行」**（未做代码签名，属预期现象）。
-
       # ── 无论如何都保存构建脚本产物 ────────────────────────────────────────
-      # ⚠️ 为什么不能直接用 actions/cache：它**只在 job 成功时**才保存。
-      #   2026-09-30 实测踩到：构建与打包都成功了，只是后面的「签名产物校验」
-      #   失败 → 缓存被跳过 → 下一次运行又回到「没有 .lib/.dll」的状态、链接必失败。
-      #   构建脚本产物是**最贵且最不该丢**的东西，所以拆成 restore + save(always())。
       - name: Save build-script outputs
         if: always() && steps.bso.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
