@@ -5,6 +5,8 @@
 #    1) 已关闭 Tauri updater 签名（不依赖 TAURI_SIGNING_PRIVATE_KEY secrets）
 #    2) 已禁用「发布到 Releases」步骤，构建产物只通过 Actions Artifacts 下载
 #    3) 保留手动触发 workflow_dispatch
+#    4) 两个 Rust 构建步骤均设置 ORT_STRATEGY=system，
+#       规避 ort-sys 2.0.0-rc.10 在 Windows CI 上复制 DirectML.dll 时的 NotFound panic
 #
 # 本地等价流程见 frontend/scripts/prepare-windows-sidecars.ps1（装 ffmpeg.exe + llama-helper.exe）。
 #
@@ -165,7 +167,13 @@ jobs:
           key: runtime-dll-${{ env.TARGET_DIR }}-${{ hashFiles('Cargo.lock') }}
 
       # ── 主程序：先 build 一次，让 build.rs 把运行时 DLL 暂存到 resources-dll/ ──
+      # ⚠️ ORT_STRATEGY=system：ort-sys 2.0.0-rc.10 在 Windows 上默认会尝试把
+      #    DirectML.dll 复制到 target/<profile>/build/examples/，该目录在 CI 中不存在，
+      #    构建脚本直接 panic（Os { code: 3, kind: NotFound }）。设为 system 后
+      #    ort-sys 跳过下载/复制逻辑，改用系统/已暂存的库，从而绕过该 bug。
       - name: Build app (stages runtime DLLs via build.rs)
+        env:
+          ORT_STRATEGY: system
         run: cargo build --profile ${{ env.BUILD_PROFILE }} -p voxminutes
 
       - name: Verify runtime DLLs
@@ -218,6 +226,8 @@ jobs:
         env:
           # 让 Tauri CLI 不要在 CI 上尝试彩色/交互输出（日志更干净）
           CI: 'true'
+          # 与上一步一致：绕开 ort-sys 的 DirectML.dll 复制 panic
+          ORT_STRATEGY: system
           # 签名已关闭：不再传入 TAURI_SIGNING_PRIVATE_KEY / _PASSWORD
 
       # 注意：原「Verify updater artifacts」步骤已删除。
